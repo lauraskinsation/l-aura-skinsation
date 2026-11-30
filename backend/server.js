@@ -1,2908 +1,753 @@
-require("dotenv").config();
-const express = require("express");
-const cors = require("cors");
-const Database = require("better-sqlite3");
-const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+
+// Load .env from backend directory or parent directory
+require("dotenv").config({ path: path.join(__dirname, ".env") });
+require("dotenv").config({ path: path.join(__dirname, "../.env") });
+
+const express = require("express");
+const cors = require("cors");
+const multer = require("multer");
 const { createClient } = require("@supabase/supabase-js");
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-
 /* =====================================================
-   BASIC SETUP
+   MIDDLEWARE
 ===================================================== */
 
-app.use(cors());
+app.use(cors({
+    origin: "*",
+    methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"]
+}));
 
-app.use(
-    express.json({
-        limit: "10mb"
-    })
-);
+app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
-app.get("/api/health", (_req, res) => {
-    res.status(200).json({
+/* =====================================================
+   SUPABASE CLIENT SETUP
+===================================================== */
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+    console.warn("WARNING: Supabase URL or Service Key is missing in environment variables.");
+}
+
+const supabase = (SUPABASE_URL && SUPABASE_KEY)
+    ? createClient(SUPABASE_URL, SUPABASE_KEY)
+    : null;
+
+/* =====================================================
+   UPLOADS / MULTER CONFIGURATION
+===================================================== */
+
+const uploadsFolder = path.join(__dirname, "uploads");
+if (!fs.existsSync(uploadsFolder)) {
+    fs.mkdirSync(uploadsFolder, { recursive: true });
+}
+
+app.use("/uploads", express.static(uploadsFolder));
+
+const storage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadsFolder),
+    filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname) || ".jpg";
+        cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`);
+    }
+});
+
+const upload = multer({
+    storage: storage,
+    limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+    fileFilter: (_req, file, cb) => {
+        if (file.mimetype && file.mimetype.startsWith("image/")) {
+            cb(null, true);
+        } else {
+            cb(new Error("Only image files are allowed."));
+        }
+    }
+});
+
+/* =====================================================
+   SUPABASE STORAGE IMAGE HELPER
+===================================================== */
+
+async function uploadImageToSupabase(file, folder = "products") {
+    if (!file) return "";
+
+    if (!supabase) {
+        return `/uploads/${file.filename}`;
+    }
+
+    try {
+        const ext = path.extname(file.originalname) || ".jpg";
+        const uniqueFilename = `${folder}/${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
+        const fileBuffer = fs.readFileSync(file.path);
+
+        const { error } = await supabase.storage
+            .from("product-images")
+            .upload(uniqueFilename, fileBuffer, {
+                contentType: file.mimetype,
+                upsert: false
+            });
+
+        if (error) {
+            console.error("Supabase Storage upload error:", error);
+            return `/uploads/${file.filename}`;
+        }
+
+        const { data } = supabase.storage
+            .from("product-images")
+            .getPublicUrl(uniqueFilename);
+
+        // Delete temporary local file
+        if (fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch (_) {}
+        }
+
+        return data.publicUrl;
+    } catch (err) {
+        console.error("Storage upload exception:", err.message);
+        return `/uploads/${file.filename}`;
+    }
+}
+
+/* =====================================================
+   HEALTH CHECK
+===================================================== */
+
+app.get("/", (_req, res) => {
+    res.json({
         success: true,
-        status: "ok",
-        service: "L'Aura backend",
+        message: "L’Aura Skinsation backend is running.",
+        database: supabase ? "Supabase PostgreSQL (Connected)" : "Disconnected",
         timestamp: new Date().toISOString()
     });
 });
 
-
-/* =====================================================
-   DATABASE
-===================================================== */
-
-const db = new Database(
-    path.join(__dirname, "l-aura.db")
-);
-/* =====================================================
-   SUPABASE STORAGE CONNECTION
-===================================================== */
-
-const supabase =
-    process.env.SUPABASE_URL &&
-    process.env.SUPABASE_SERVICE_ROLE_KEY
-        ? createClient(
-            process.env.SUPABASE_URL,
-            process.env.SUPABASE_SERVICE_ROLE_KEY
-        )
-        : null;
-
-
-/* =====================================================
-   UPLOAD IMAGE TO SUPABASE
-===================================================== */
-
-async function uploadImageToSupabase(file, folder) {
-
-    if (!file) {
-        return "";
+app.get("/api/health", async (_req, res) => {
+    let dbStatus = "not_configured";
+    if (supabase) {
+        try {
+            const { error } = await supabase.from("products").select("id").limit(1);
+            dbStatus = error ? `error: ${error.message}` : "connected";
+        } catch (e) {
+            dbStatus = `exception: ${e.message}`;
+        }
     }
+    res.json({
+        success: true,
+        status: "ok",
+        database: dbStatus,
+        service: "L’Aura Skinsation API",
+        timestamp: new Date().toISOString()
+    });
+});
 
-    // Keep local uploads working if Supabase is not configured.
-    if (!supabase) {
-        return "/uploads/" + file.filename;
-    }
-    
+/* =====================================================
+   PRODUCTS API
+===================================================== */
+
+// GET ALL PRODUCTS
+app.get("/api/products", async (_req, res) => {
     try {
-
-        const extension =
-            path.extname(file.originalname) || ".jpg";
-
-        const uniqueFilename =
-            Date.now() +
-            "-" +
-            Math.round(Math.random() * 1e9) +
-            extension;
-
-        const storagePath =
-            folder + "/" + uniqueFilename;
-
-        const fileBuffer =
-            fs.readFileSync(file.path);
-
-        const { error } =
-            await supabase.storage
-                .from("product-images")
-                .upload(
-                    storagePath,
-                    fileBuffer,
-                    {
-                        contentType: file.mimetype,
-                        upsert: false
-                    }
-                );
-
-        if (error) {
-            throw error;
+        if (!supabase) {
+            return res.status(500).json({ success: false, message: "Database not configured." });
         }
+        const { data: products, error } = await supabase
+            .from("products")
+            .select("*")
+            .order("id", { ascending: false });
 
-        const { data } =
-            supabase.storage
-                .from("product-images")
-                .getPublicUrl(storagePath);
+        if (error) throw error;
 
-        // Remove the temporary local file after a successful upload.
-        if (fs.existsSync(file.path)) {
-            fs.unlinkSync(file.path);
-        }
-
-        return data.publicUrl;
-
+        res.json({ success: true, products: products || [] });
     } catch (error) {
-
-        console.error(
-            "SUPABASE IMAGE UPLOAD ERROR:",
-            error.message
-        );
-
-        throw error;
-
+        console.error("GET PRODUCTS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load products." });
     }
-}
-
-/* =====================================================
-   UPLOADS FOLDER
-===================================================== */
-
-const uploadsFolder = path.join(
-    __dirname,
-    "uploads"
-);
-
-if (!fs.existsSync(uploadsFolder)) {
-
-    fs.mkdirSync(
-        uploadsFolder,
-        {
-            recursive: true
-        }
-    );
-
-}
-
-app.use(
-    "/uploads",
-    express.static(uploadsFolder)
-);
-
-
-/* =====================================================
-   MULTER IMAGE UPLOAD
-===================================================== */
-
-const storage = multer.diskStorage({
-
-    destination: function (req, file, cb) {
-
-        cb(
-            null,
-            uploadsFolder
-        );
-
-    },
-
-    filename: function (req, file, cb) {
-
-        const extension =
-            path.extname(file.originalname);
-
-        const filename =
-            Date.now() +
-            "-" +
-            Math.round(
-                Math.random() * 1e9
-            ) +
-            extension;
-
-        cb(
-            null,
-            filename
-        );
-
-    }
-
 });
 
+// GET SINGLE PRODUCT
+app.get("/api/products/:id", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { data: product, error } = await supabase
+            .from("products")
+            .select("*")
+            .eq("id", id)
+            .single();
 
-const upload = multer({
-
-    storage: storage,
-
-    limits: {
-        fileSize: 5 * 1024 * 1024
-    },
-
-    fileFilter: function (
-        req,
-        file,
-        cb
-    ) {
-
-        if (
-            file.mimetype &&
-            file.mimetype.startsWith(
-                "image/"
-            )
-        ) {
-
-            cb(null, true);
-
-        } else {
-
-            cb(
-                new Error(
-                    "Only image files are allowed."
-                )
-            );
-
+        if (error || !product) {
+            return res.status(404).json({ success: false, message: "Product not found." });
         }
 
+        res.json({ success: true, product });
+    } catch (error) {
+        console.error("GET PRODUCT ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load product." });
     }
-
 });
 
-
-/* =====================================================
-   PRODUCTS TABLE
-===================================================== */
-
-db.prepare(`
-    CREATE TABLE IF NOT EXISTS products (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        name TEXT NOT NULL,
-
-        price REAL NOT NULL,
-
-        description TEXT NOT NULL,
-
-        skin_type TEXT NOT NULL,
-
-        concern TEXT NOT NULL,
-
-        image TEXT,
-
-        stock INTEGER DEFAULT 0,
-
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-
-    )
-`).run();
-
-
-/* =====================================================
-   ORDERS TABLE
-===================================================== */
-
-db.prepare(`
-    CREATE TABLE IF NOT EXISTS orders (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        customer_name TEXT NOT NULL,
-
-        email TEXT,
-
-        phone TEXT,
-
-        address TEXT,
-
-        items TEXT NOT NULL,
-
-        total REAL NOT NULL,
-
-        status TEXT DEFAULT 'Pending',
-
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-
-    )
-`).run();
-
-
-/* =====================================================
-   ORDERS DATABASE UPGRADES
-   Add fields needed for delivery and payments
-===================================================== */
-
-const orderColumns = db.prepare(`
-    PRAGMA table_info(orders)
-`).all();
-
-const hasColumn = (columnName) =>
-    orderColumns.some(
-        column => column.name === columnName
-    );
-
-
-if (!hasColumn("city")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN city TEXT
-    `).run();
-
-}
-
-
-if (!hasColumn("state")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN state TEXT
-    `).run();
-
-}
-
-
-if (!hasColumn("payment_method")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN payment_method TEXT DEFAULT 'Bank Transfer'
-    `).run();
-
-}
-
-
-if (!hasColumn("payment_status")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN payment_status TEXT DEFAULT 'Pending'
-    `).run();
-
-}
-
-
-if (!hasColumn("payment_reference")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN payment_reference TEXT
-    `).run();
-
-}
-
-
-if (!hasColumn("paid_at")) {
-
-    db.prepare(`
-        ALTER TABLE orders
-        ADD COLUMN paid_at DATETIME
-    `).run();
-
-}
-
-
-/* =====================================================
-   REVIEWS TABLE
-===================================================== */
-
-db.prepare(`
-    CREATE TABLE IF NOT EXISTS reviews (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        customer_name TEXT NOT NULL,
-
-        rating INTEGER NOT NULL,
-
-        review TEXT NOT NULL,
-
-        before_image TEXT,
-
-        after_image TEXT,
-
-        published INTEGER DEFAULT 1,
-
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-
-    )
-`).run();
-
-
-/* =====================================================
-   SKIN RECOMMENDATION REQUESTS TABLE
-===================================================== */
-
-db.prepare(`
-    CREATE TABLE IF NOT EXISTS recommendation_requests (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        main_concern TEXT NOT NULL,
-
-        current_product TEXT,
-
-        skin_type TEXT NOT NULL,
-
-        previous_products TEXT,
-
-        budget TEXT,
-
-        irritation TEXT,
-
-        allergies TEXT,
-
-        routine TEXT,
-
-        customer_name TEXT NOT NULL,
-
-        customer_email TEXT NOT NULL,
-
-        customer_phone TEXT,
-
-        status TEXT DEFAULT 'New',
-
-        recommendation TEXT,
-
-        recommendation_notes TEXT,
-
-        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-
-    )
-`).run();
-
-
-/* =====================================================
-   RECOMMENDATION REQUEST DATABASE MIGRATION
-===================================================== */
-
-try {
-
-    db.prepare(`
-        ALTER TABLE recommendation_requests
-        ADD COLUMN recommendation TEXT
-    `).run();
-
-} catch (error) {
-
-    if (
-        !error.message.includes(
-            "duplicate column name"
-        )
-    ) {
-
-        console.error(
-            "Recommendation column migration error:",
-            error.message
-        );
-
-    }
-
-}
-
-
-try {
-
-    db.prepare(`
-        ALTER TABLE recommendation_requests
-        ADD COLUMN recommendation_notes TEXT
-    `).run();
-
-} catch (error) {
-
-    if (
-        !error.message.includes(
-            "duplicate column name"
-        )
-    ) {
-
-        console.error(
-            "Recommendation notes migration error:",
-            error.message
-        );
-
-    }
-
-}
-
-
-/* =====================================================
-   GET ALL RECOMMENDATION REQUESTS
-===================================================== */
-
-app.get(
-    "/api/recommendation-requests",
-    (req, res) => {
-
-        try {
-
-            const requests =
-                db.prepare(`
-                    SELECT *
-                    FROM recommendation_requests
-                    ORDER BY id DESC
-                `).all();
-
-
-            res.json({
-
-                success: true,
-
-                requests: requests
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET RECOMMENDATION REQUESTS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
+// ADD NEW PRODUCT
+app.post("/api/products", upload.single("image"), async (req, res) => {
+    try {
+        const { name, price, description, skinType, skin_type, concern, stock } = req.body || {};
+        const finalSkinType = skinType || skin_type;
+
+        if (!name || price === undefined || !description || !finalSkinType || !concern) {
+            return res.status(400).json({
                 success: false,
-
-                message:
-                    "Could not load recommendation requests."
-
+                message: "Please provide all required product information."
             });
-
         }
 
+        const numericPrice = Number(price);
+        const numericStock = Number(stock || 0);
+
+        if (Number.isNaN(numericPrice) || Number.isNaN(numericStock)) {
+            return res.status(400).json({
+                success: false,
+                message: "Price and stock must be valid numbers."
+            });
+        }
+
+        let imagePath = "";
+        if (req.file) {
+            imagePath = await uploadImageToSupabase(req.file, "products");
+        }
+
+        const { data: newProduct, error } = await supabase
+            .from("products")
+            .insert([{
+                name: name.trim(),
+                price: numericPrice,
+                description: description.trim(),
+                skin_type: finalSkinType.trim(),
+                concern: concern.trim(),
+                image: imagePath,
+                stock: numericStock
+            }])
+            .select()
+            .single();
+
+        if (error) throw error;
+
+        res.status(201).json({
+            success: true,
+            message: "Product added successfully to Supabase.",
+            product: newProduct
+        });
+    } catch (error) {
+        console.error("ADD PRODUCT ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: error.message || "Could not add product."
+        });
     }
-);
+});
 
+// UPDATE PRODUCT
+app.put("/api/products/:id", upload.single("image"), async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { name, price, description, skinType, skin_type, concern, stock } = req.body || {};
 
-/* =====================================================
-   ADD RECOMMENDATION REQUEST
-===================================================== */
-
-app.post(
-    "/api/recommendation-requests",
-    (req, res) => {
-
-        try {
-
-            const {
-
-                mainConcern,
-
-                currentProduct,
-
-                skinType,
-
-                previousProducts,
-
-                budget,
-
-                irritation,
-
-                allergies,
-
-                routine,
-
-                customerName,
-
-                customerEmail,
-
-                customerPhone
-
-            } = req.body;
-
-
-            if (
-                !mainConcern ||
-                !skinType ||
-                !customerName ||
-                !customerEmail
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Please provide your main concern, skin type, name and email."
-
-                });
-
+        const updates = {};
+        if (name) updates.name = name.trim();
+        if (price !== undefined && price !== "") {
+            const numericPrice = Number(price);
+            if (Number.isNaN(numericPrice)) {
+                return res.status(400).json({ success: false, message: "Price must be a valid number." });
             }
-
-
-            const result =
-                db.prepare(`
-                    INSERT INTO recommendation_requests
-                    (
-                        main_concern,
-                        current_product,
-                        skin_type,
-                        previous_products,
-                        budget,
-                        irritation,
-                        allergies,
-                        routine,
-                        customer_name,
-                        customer_email,
-                        customer_phone,
-                        status
-                    )
-                    VALUES
-                    (
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        'New'
-                    )
-                `).run(
-
-                    mainConcern,
-
-                    currentProduct || "",
-
-                    skinType,
-
-                    previousProducts || "",
-
-                    budget || "",
-
-                    irritation || "",
-
-                    allergies || "",
-
-                    routine || "",
-
-                    customerName,
-
-                    customerEmail,
-
-                    customerPhone || ""
-
-                );
-
-
-            const newRequest =
-                db.prepare(`
-                    SELECT *
-                    FROM recommendation_requests
-                    WHERE id = ?
-                `).get(
-                    result.lastInsertRowid
-                );
-
-
-            res.status(201).json({
-
-                success: true,
-
-                message:
-                    "Skincare assessment submitted successfully.",
-
-                request:
-                    newRequest
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "ADD RECOMMENDATION REQUEST ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    error.message ||
-                    "Could not submit skincare assessment."
-
-            });
-
+            updates.price = numericPrice;
+        }
+        if (description) updates.description = description.trim();
+        if (skinType || skin_type) updates.skin_type = (skinType || skin_type).trim();
+        if (concern) updates.concern = concern.trim();
+        if (stock !== undefined && stock !== "") {
+            const numericStock = Number(stock);
+            if (Number.isNaN(numericStock)) {
+                return res.status(400).json({ success: false, message: "Stock must be a valid number." });
+            }
+            updates.stock = numericStock;
         }
 
-    }
-);
-
-
-/* =====================================================
-   CONTACT SETTINGS TABLE
-===================================================== */
-
-db.prepare(`
-    CREATE TABLE IF NOT EXISTS contact_settings (
-
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-
-        whatsapp TEXT,
-
-        phone TEXT,
-
-        email TEXT,
-
-        instagram TEXT,
-
-        tiktok TEXT,
-
-        address TEXT,
-
-        delivery_areas TEXT,
-
-        delivery_fee TEXT,
-
-        payment_methods TEXT,
-
-        recommendation_fee TEXT,
-
-        bank_name TEXT,
-
-        account_name TEXT,
-
-        account_number TEXT,
-
-        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-
-    )
-`).run();
-
-
-/* =====================================================
-   CONTACT SETTINGS DATABASE MIGRATION
-===================================================== */
-
-const contactColumns = db.prepare(`
-    PRAGMA table_info(contact_settings)
-`).all();
-
-const hasContactColumn = (columnName) =>
-    contactColumns.some(
-        column => column.name === columnName
-    );
-
-
-if (!hasContactColumn("tiktok")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN tiktok TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("delivery_areas")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN delivery_areas TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("delivery_fee")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN delivery_fee TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("payment_methods")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN payment_methods TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("recommendation_fee")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN recommendation_fee TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("bank_name")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN bank_name TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("account_name")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN account_name TEXT
-    `).run();
-
-}
-
-
-if (!hasContactColumn("account_number")) {
-
-    db.prepare(`
-        ALTER TABLE contact_settings
-        ADD COLUMN account_number TEXT
-    `).run();
-
-}
-
-
-/* =====================================================
-   DEFAULT CONTACT ROW
-===================================================== */
-
-const existingContact =
-    db.prepare(
-        "SELECT id FROM contact_settings WHERE id = 1"
-    ).get();
-
-
-if (!existingContact) {
-
-    db.prepare(`
-        INSERT INTO contact_settings
-        (
-            id,
-            whatsapp,
-            phone,
-            email,
-            instagram,
-            tiktok,
-            address,
-            delivery_areas,
-            delivery_fee,
-            payment_methods,
-            recommendation_fee,
-            bank_name,
-            account_name,
-            account_number
-        )
-        VALUES
-        (
-            1,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?,
-            ?
-        )
-    `).run(
-
-        "2349046819250",
-
-        "",
-
-        "lauraskinsation@gmail.com",
-
-        "l_aura_skinsation",
-
-        "l_aura_skinsation",
-
-        "Kwara State / Lagos State / Nigeria",
-
-        "Ilorin / Lagos State / Nationwide Nigeria",
-
-        "Varies by location",
-
-        "Paystack + Bank Transfer",
-
-        "₦5,000 (Free when recommended products are purchased)",
-
-        "",
-
-        "",
-
-        ""
-
-    );
-
-}
-
-
-/* =====================================================
-   SEED PRODUCTS
-===================================================== */
-
-const productCount =
-    db.prepare(
-        "SELECT COUNT(*) AS count FROM products"
-    ).get();
-
-
-if (productCount.count === 0) {
-
-    const insertProduct =
-        db.prepare(`
-            INSERT INTO products
-            (
-                name,
-                price,
-                description,
-                skin_type,
-                concern,
-                image,
-                stock
-            )
-            VALUES
-            (
-                ?,
-                ?,
-                ?,
-                ?,
-                ?,
-                ?,
-                ?
-            )
-        `);
-
-
-    insertProduct.run(
-
-        "Gentle Facial Cleanser",
-
-        15000,
-
-        "A gentle cleanser that removes dirt and impurities without stripping the skin.",
-
-        "Normal, Dry, Sensitive",
-
-        "Dryness, Weak Skin Barrier",
-
-        "",
-
-        10
-
-    );
-
-
-    insertProduct.run(
-
-        "Brightening Serum",
-
-        18000,
-
-        "A lightweight serum designed to support a brighter and more even-looking complexion.",
-
-        "Normal, Combination, Oily",
-
-        "Dark Spots, Uneven Skin Tone, Dullness",
-
-        "",
-
-        10
-
-    );
-
-
-    insertProduct.run(
-
-        "Barrier Repair Cream",
-
-        20000,
-
-        "A nourishing moisturizer designed to support and strengthen the skin barrier.",
-
-        "Dry, Sensitive, Combination",
-
-        "Dryness, Rough Texture, Weak Skin Barrier",
-
-        "",
-
-        10
-
-    );
-
-}
-
-
-/* =====================================================
-   TEST ROUTE
-===================================================== */
-
-app.get(
-    "/",
-    (req, res) => {
+        if (req.file) {
+            updates.image = await uploadImageToSupabase(req.file, "products");
+        }
+
+        const { data: updatedProduct, error } = await supabase
+            .from("products")
+            .update(updates)
+            .eq("id", id)
+            .select()
+            .single();
+
+        if (error) throw error;
 
         res.json({
-
             success: true,
-
-            message:
-                "L’Aura backend is running."
-
+            message: "Product updated successfully.",
+            product: updatedProduct
         });
-
+    } catch (error) {
+        console.error("UPDATE PRODUCT ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: error.message || "Could not update product."
+        });
     }
-);
+});
 
+// DELETE PRODUCT
+app.delete("/api/products/:id", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { error } = await supabase
+            .from("products")
+            .delete()
+            .eq("id", id);
+
+        if (error) throw error;
+
+        res.json({ success: true, message: "Product deleted successfully." });
+    } catch (error) {
+        console.error("DELETE PRODUCT ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not delete product." });
+    }
+});
 
 /* =====================================================
-   GET ALL PRODUCTS
+   CUSTOMER REVIEWS API
 ===================================================== */
 
-app.get(
-    "/api/products",
-    (req, res) => {
+// GET PUBLISHED REVIEWS (STOREFRONT)
+app.get("/api/reviews", async (_req, res) => {
+    try {
+        const { data: reviews, error } = await supabase
+            .from("reviews")
+            .select("*")
+            .eq("published", 1)
+            .order("id", { ascending: false });
 
-        try {
-
-            const products =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    ORDER BY id DESC
-                `).all();
-
-
-            res.json({
-
-                success: true,
-
-                products: products
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET PRODUCTS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load products."
-
-            });
-
-        }
-
+        if (error) throw error;
+        res.json({ success: true, reviews: reviews || [] });
+    } catch (error) {
+        console.error("GET REVIEWS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load reviews." });
     }
-);
+});
 
+// GET ALL REVIEWS (ADMIN)
+app.get("/api/admin/reviews", async (_req, res) => {
+    try {
+        const { data: reviews, error } = await supabase
+            .from("reviews")
+            .select("*")
+            .order("id", { ascending: false });
 
-/* =====================================================
-   GET ONE PRODUCT
-===================================================== */
-
-app.get(
-    "/api/products/:id",
-    (req, res) => {
-
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const product =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    WHERE id = ?
-                `).get(id);
-
-
-            if (!product) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    message:
-                        "Product not found."
-
-                });
-
-            }
-
-
-            res.json({
-
-                success: true,
-
-                product: product
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET PRODUCT ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load product."
-
-            });
-
-        }
-
+        if (error) throw error;
+        res.json({ success: true, reviews: reviews || [] });
+    } catch (error) {
+        console.error("GET ADMIN REVIEWS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load reviews." });
     }
-);
+});
 
-
-/* =====================================================
-   ADD PRODUCT
-===================================================== */
-
-app.post(
-    "/api/products",
-    upload.single("image"),
-    async (req, res) => {
-
-        try {
-
-            const {
-
-                name,
-
-                price,
-
-                description,
-
-                skinType,
-
-                skin_type,
-
-                concern,
-
-                stock
-
-            } = req.body;
-
-
-            const finalSkinType =
-                skinType || skin_type;
-
-
-            if (
-                !name ||
-                price === undefined ||
-                !description ||
-                !finalSkinType ||
-                !concern
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Please provide all required product information."
-
-                });
-
-            }
-
-
-            const numericPrice =
-                Number(price);
-
-
-            const numericStock =
-                Number(stock || 0);
-
-
-            if (
-                Number.isNaN(
-                    numericPrice
-                )
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Product price must be a valid number."
-
-                });
-
-            }
-
-
-            if (
-                Number.isNaN(
-                    numericStock
-                )
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Stock must be a valid number."
-
-                });
-
-            }
-
-
-            let imagePath = "";
-
-               if (req.file) {
-
-              imagePath = await uploadImageToSupabase(
-              req.file,
-             "products"
-                  );
- 
-            }
-
-
-            const result =
-                db.prepare(`
-                    INSERT INTO products
-                    (
-                        name,
-                        price,
-                        description,
-                        skin_type,
-                        concern,
-                        image,
-                        stock
-                    )
-                    VALUES
-                    (
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?
-                    )
-                `).run(
-
-                    name,
-
-                    numericPrice,
-
-                    description,
-
-                    finalSkinType,
-
-                    concern,
-
-                    imagePath,
-
-                    numericStock
-
-                );
-
-
-            const newProduct =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    WHERE id = ?
-                `).get(
-                    result.lastInsertRowid
-                );
-
-
-            res.status(201).json({
-
-                success: true,
-
-                message:
-                    "Product added successfully.",
-
-                product:
-                    newProduct
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "================================="
-            );
-
-            console.error(
-                "ADD PRODUCT ERROR:"
-            );
-
-            console.error(error);
-
-            console.error(
-                "================================="
-            );
-
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    error.message ||
-                    "Could not add product."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   UPDATE PRODUCT
-===================================================== */
-
-app.put(
-    "/api/products/:id",
-    upload.single("image"),
-    async (req, res) => {
-
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const existingProduct =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    WHERE id = ?
-                `).get(id);
-
-
-            if (!existingProduct) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    message:
-                        "Product not found."
-
-                });
-
-            }
-
-
-            const {
-
-                name,
-
-                price,
-
-                description,
-
-                skinType,
-
-                skin_type,
-
-                concern,
-
-                stock
-
-            } = req.body;
-
-
-            const finalSkinType =
-                skinType || skin_type;
-
-
-            if (
-                !name ||
-                price === undefined ||
-                !description ||
-                !finalSkinType ||
-                !concern
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Please provide all required product information."
-
-                });
-
-            }
-
-
-           let imagePath =
-    existingProduct.image || "";
-
-if (req.file) {
-
-    imagePath = await uploadImageToSupabase(
-        req.file,
-        "products"
-    );
-
-    // Remove the previous image only if it was stored locally.
-    if (
-        existingProduct.image &&
-        existingProduct.image.startsWith("/uploads/")
-    ) {
-
-        const oldImagePath = path.join(
-            __dirname,
-            existingProduct.image
-        );
-
-        if (fs.existsSync(oldImagePath)) {
-            fs.unlinkSync(oldImagePath);
-        }
-
-    }
-
-}
-
-            db.prepare(`
-                UPDATE products
-
-                SET
-                    name = ?,
-                    price = ?,
-                    description = ?,
-                    skin_type = ?,
-                    concern = ?,
-                    image = ?,
-                    stock = ?
-
-                WHERE id = ?
-            `).run(
-
-                name,
-
-                Number(price),
-
-                description,
-
-                finalSkinType,
-
-                concern,
-
-                imagePath,
-
-                Number(stock || 0),
-
-                id
-
-            );
-
-
-            const updatedProduct =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    WHERE id = ?
-                `).get(id);
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Product updated successfully.",
-
-                product:
-                    updatedProduct
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "UPDATE PRODUCT ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    error.message ||
-                    "Could not update product."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   DELETE PRODUCT
-===================================================== */
-
-app.delete(
-    "/api/products/:id",
-    (req, res) => {
-
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const product =
-                db.prepare(`
-                    SELECT *
-                    FROM products
-                    WHERE id = ?
-                `).get(id);
-
-
-            if (!product) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    message:
-                        "Product not found."
-
-                });
-
-            }
-
-
-            if (
-                product.image &&
-                product.image.startsWith(
-                    "/uploads/"
-                )
-            ) {
-
-                const imagePath =
-                    path.join(
-                        __dirname,
-                        product.image
-                    );
-
-
-                if (
-                    fs.existsSync(
-                        imagePath
-                    )
-                ) {
-
-                    fs.unlinkSync(
-                        imagePath
-                    );
-
-                }
-
-            }
-
-
-            db.prepare(`
-                DELETE FROM products
-                WHERE id = ?
-            `).run(id);
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Product deleted successfully."
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "DELETE PRODUCT ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not delete product."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   PUBLIC REVIEWS
-===================================================== */
-
-app.get(
-    "/api/reviews",
-    (req, res) => {
-
-        try {
-
-            const reviews =
-                db.prepare(`
-                    SELECT *
-                    FROM reviews
-                    WHERE published = 1
-                    ORDER BY id DESC
-                `).all();
-
-
-            res.json({
-
-                success: true,
-
-                reviews: reviews
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET REVIEWS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load reviews."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   ADMIN REVIEWS
-===================================================== */
-
-app.get(
-    "/api/admin/reviews",
-    (req, res) => {
-
-        try {
-
-            const reviews =
-                db.prepare(`
-                    SELECT *
-                    FROM reviews
-                    ORDER BY id DESC
-                `).all();
-
-
-            res.json({
-
-                success: true,
-
-                reviews: reviews
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET ADMIN REVIEWS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load admin reviews."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   ADD REVIEW
-===================================================== */
-
+// ADD REVIEW
 app.post(
     "/api/reviews",
     upload.fields([
-        {
-            name: "beforeImage",
-            maxCount: 1
-        },
-        {
-            name: "afterImage",
-            maxCount: 1
-        }
+        { name: "beforeImage", maxCount: 1 },
+        { name: "afterImage", maxCount: 1 }
     ]),
-     async (req, res) => {
-
+    async (req, res) => {
         try {
+            const { customerName, customer_name, rating, review } = req.body;
+            const finalCustomerName = customerName || customer_name;
 
-            const {
-
-                customerName,
-
-                rating,
-
-                review
-
-            } = req.body;
-
-
-            if (
-                !customerName ||
-                !rating ||
-                !review
-            ) {
-
+            if (!finalCustomerName || !rating || !review) {
                 return res.status(400).json({
-
                     success: false,
-
-                    message:
-                        "Please provide the customer name, rating and review."
-
+                    message: "Please fill in all review fields."
                 });
-
             }
 
+            let beforeImageUrl = "";
+            let afterImageUrl = "";
 
-           let beforeImage = "";
-           let afterImage = "";
+            if (req.files && req.files.beforeImage && req.files.beforeImage[0]) {
+                beforeImageUrl = await uploadImageToSupabase(req.files.beforeImage[0], "reviews/before");
+            }
+            if (req.files && req.files.afterImage && req.files.afterImage[0]) {
+                afterImageUrl = await uploadImageToSupabase(req.files.afterImage[0], "reviews/after");
+            }
 
-           // Upload BEFORE image to Supabase
-           if (
-         req.files &&
-          req.files.beforeImage &&
-        req.files.beforeImage[0]
-) {
+            const { data: newReview, error } = await supabase
+                .from("reviews")
+                .insert([{
+                    customer_name: finalCustomerName.trim(),
+                    rating: Number(rating) || 5,
+                    review: review.trim(),
+                    before_image: beforeImageUrl,
+                    after_image: afterImageUrl,
+                    published: 1
+                }])
+                .select()
+                .single();
 
-         beforeImage = await uploadImageToSupabase(
-         req.files.beforeImage[0],
-        "reviews/before"
-    );
-
-}
-
-// Upload AFTER image to Supabase
-if (
-    req.files &&
-    req.files.afterImage &&
-    req.files.afterImage[0]
-) {
-
-    afterImage = await uploadImageToSupabase(
-        req.files.afterImage[0],
-        "reviews/after"
-    );
-
-}
-
-            const result =
-                db.prepare(`
-                    INSERT INTO reviews
-                    (
-                        customer_name,
-                        rating,
-                        review,
-                        before_image,
-                        after_image,
-                        published
-                    )
-                    VALUES
-                    (
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        1
-                    )
-                `).run(
-
-                    customerName,
-
-                    Number(rating),
-
-                    review,
-
-                    beforeImage,
-
-                    afterImage
-
-                );
-
-
-            const newReview =
-                db.prepare(`
-                    SELECT *
-                    FROM reviews
-                    WHERE id = ?
-                `).get(
-                    result.lastInsertRowid
-                );
-
+            if (error) throw error;
 
             res.status(201).json({
-
                 success: true,
-
-                message:
-                    "Review added successfully.",
-
-                review:
-                    newReview
-
+                message: "Review added successfully.",
+                review: newReview
             });
-
         } catch (error) {
-
-            console.error(
-                "ADD REVIEW ERROR:",
-                error
-            );
-
+            console.error("ADD REVIEW ERROR:", error);
             res.status(500).json({
-
                 success: false,
-
-                message:
-                    error.message ||
-                    "Could not add review."
-
+                message: error.message || "Could not add review."
             });
-
         }
-
     }
 );
 
+// TOGGLE PUBLISH REVIEW
+app.put("/api/reviews/:id/publish", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        let nextPublished;
 
-/* =====================================================
-   DELETE REVIEW
-===================================================== */
+        if (req.body && req.body.published !== undefined) {
+            nextPublished = Number(req.body.published) ? 1 : 0;
+        } else {
+            const { data: current, error: fetchError } = await supabase
+                .from("reviews")
+                .select("published")
+                .eq("id", id)
+                .single();
 
-app.delete(
-    "/api/reviews/:id",
-    (req, res) => {
-
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const review =
-                db.prepare(`
-                    SELECT *
-                    FROM reviews
-                    WHERE id = ?
-                `).get(id);
-
-
-            if (!review) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    message:
-                        "Review not found."
-
-                });
-
+            if (fetchError || !current) {
+                return res.status(404).json({ success: false, message: "Review not found." });
             }
-
-
-            const images = [
-
-                review.before_image,
-
-                review.after_image
-
-            ];
-
-
-            images.forEach(
-                (image) => {
-
-                    if (
-                        image &&
-                        image.startsWith(
-                            "/uploads/"
-                        )
-                    ) {
-
-                        const imagePath =
-                            path.join(
-                                __dirname,
-                                image
-                            );
-
-
-                        if (
-                            fs.existsSync(
-                                imagePath
-                            )
-                        ) {
-
-                            fs.unlinkSync(
-                                imagePath
-                            );
-
-                        }
-
-                    }
-
-                }
-            );
-
-
-            db.prepare(`
-                DELETE FROM reviews
-                WHERE id = ?
-            `).run(id);
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Review deleted successfully."
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "DELETE REVIEW ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not delete review."
-
-            });
-
+            nextPublished = current.published ? 0 : 1;
         }
 
-    }
-);
+        const { error } = await supabase
+            .from("reviews")
+            .update({ published: nextPublished })
+            .eq("id", id);
 
+        if (error) throw error;
+        res.json({ success: true, message: "Review visibility updated.", published: nextPublished });
+    } catch (error) {
+        console.error("TOGGLE REVIEW ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not update review status." });
+    }
+});
+
+// DELETE REVIEW
+app.delete("/api/reviews/:id", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { error } = await supabase.from("reviews").delete().eq("id", id);
+        if (error) throw error;
+        res.json({ success: true, message: "Review deleted successfully." });
+    } catch (error) {
+        console.error("DELETE REVIEW ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not delete review." });
+    }
+});
 
 /* =====================================================
-   PUBLISH / UNPUBLISH REVIEW
+   RECOMMENDATION REQUESTS API
 ===================================================== */
 
-app.put(
-    "/api/reviews/:id/publish",
-    (req, res) => {
+// GET ALL RECOMMENDATION REQUESTS
+app.get("/api/recommendation-requests", async (_req, res) => {
+    try {
+        const { data: requests, error } = await supabase
+            .from("recommendation_requests")
+            .select("*")
+            .order("id", { ascending: false });
 
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const published =
-                req.body.published ? 1 : 0;
-
-
-            db.prepare(`
-                UPDATE reviews
-                SET published = ?
-                WHERE id = ?
-            `).run(
-
-                published,
-
-                id
-
-            );
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Review status updated."
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "PUBLISH REVIEW ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not update review."
-
-            });
-
-        }
-
+        if (error) throw error;
+        res.json({ success: true, requests: requests || [] });
+    } catch (error) {
+        console.error("GET RECOMMENDATION REQUESTS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load recommendation requests." });
     }
-);
-
-
-/* =====================================================
-   UPDATE RECOMMENDATION REQUEST STATUS
-===================================================== */
-
-app.put(
-    "/api/recommendation-requests/:id/status",
-    (req, res) => {
-
-        try {
-
-            const {
-                status
-            } = req.body;
-
-
-            const allowedStatuses = [
-
-                "New",
-
-                "Reviewed",
-
-                "Recommended",
-
-                "Completed"
-
-            ];
-
-
-            if (
-                !allowedStatuses.includes(
-                    status
-                )
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    error:
-                        "Invalid status"
-
-                });
-
-            }
-
-
-            const result =
-                db.prepare(`
-                    UPDATE recommendation_requests
-
-                    SET status = ?
-
-                    WHERE id = ?
-                `).run(
-
-                    status,
-
-                    req.params.id
-
-                );
-
-
-            if (
-                result.changes === 0
-            ) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    error:
-                        "Recommendation request not found"
-
-                });
-
-            }
-
-
-            const request =
-                db.prepare(`
-                    SELECT *
-                    FROM recommendation_requests
-                    WHERE id = ?
-                `).get(
-                    req.params.id
-                );
-
-
-            res.json({
-
-                success: true,
-
-                request:
-                    request
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "UPDATE RECOMMENDATION STATUS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                error:
-                    "Failed to update recommendation status"
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   SAVE SKINCARE RECOMMENDATION
-===================================================== */
-
-app.put(
-    "/api/recommendation-requests/:id/recommendation",
-    (req, res) => {
-
-        try {
-
-            const {
-
-                recommendation,
-
-                recommendation_notes
-
-            } = req.body;
-
-
-            if (
-                !recommendation ||
-                !recommendation.trim()
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    error:
-                        "Please enter a recommendation."
-
-                });
-
-            }
-
-
-            const result =
-                db.prepare(`
-                    UPDATE recommendation_requests
-
-                    SET
-                        recommendation = ?,
-                        recommendation_notes = ?
-
-                    WHERE id = ?
-                `).run(
-
-                    recommendation.trim(),
-
-                    recommendation_notes
-                        ? recommendation_notes.trim()
-                        : "",
-
-                    req.params.id
-
-                );
-
-
-            if (
-                result.changes === 0
-            ) {
-
-                return res.status(404).json({
-
-                    success: false,
-
-                    error:
-                        "Recommendation request not found"
-
-                });
-
-            }
-
-
-            const request =
-                db.prepare(`
-                    SELECT *
-                    FROM recommendation_requests
-                    WHERE id = ?
-                `).get(
-                    req.params.id
-                );
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Recommendation saved successfully.",
-
-                request:
-                    request
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "SAVE RECOMMENDATION ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                error:
-                    "Failed to save recommendation."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   GET CONTACT INFORMATION
-===================================================== */
-
-app.get(
-    "/api/contact",
-    (req, res) => {
-
-        try {
-
-            const contact =
-                db.prepare(`
-                    SELECT *
-                    FROM contact_settings
-                    WHERE id = 1
-                `).get();
-
-
-            res.json({
-
-                success: true,
-
-                contact:
-                    contact
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET CONTACT ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load contact information."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   SAVE CONTACT INFORMATION
-===================================================== */
-
-app.put(
-    "/api/contact",
-    (req, res) => {
-
-        try {
-
-            const {
-
-                whatsapp,
-
-                phone,
-
-                email,
-
-                instagram,
-
-                tiktok,
-
-                address,
-
-                delivery_areas,
-
-                delivery_fee,
-
-                payment_methods,
-
-                recommendation_fee,
-
-                bank_name,
-
-                account_name,
-
-                account_number
-
-            } = req.body;
-
-
-            db.prepare(`
-                UPDATE contact_settings
-
-                SET
-                    whatsapp = ?,
-                    phone = ?,
-                    email = ?,
-                    instagram = ?,
-                    tiktok = ?,
-                    address = ?,
-                    delivery_areas = ?,
-                    delivery_fee = ?,
-                    payment_methods = ?,
-                    recommendation_fee = ?,
-                    bank_name = ?,
-                    account_name = ?,
-                    account_number = ?,
-                    updated_at = CURRENT_TIMESTAMP
-
-                WHERE id = 1
-            `).run(
-
-                whatsapp || "",
-
-                phone || "",
-
-                email || "",
-
-                instagram || "",
-
-                tiktok || "",
-
-                address || "",
-
-                delivery_areas || "",
-
-                delivery_fee || "",
-
-                payment_methods || "",
-
-                recommendation_fee || "",
-
-                bank_name || "",
-
-                account_name || "",
-
-                account_number || ""
-
-            );
-
-
-            const contact =
-                db.prepare(`
-                    SELECT *
-                    FROM contact_settings
-                    WHERE id = 1
-                `).get();
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Contact information saved successfully.",
-
-                contact:
-                    contact
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "SAVE CONTACT ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not save contact information."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   GET ORDERS
-===================================================== */
-
-app.get(
-    "/api/orders",
-    (req, res) => {
-
-        try {
-
-            const orders =
-                db.prepare(`
-                    SELECT *
-                    FROM orders
-                    ORDER BY id DESC
-                `).all();
-
-
-            res.json({
-
-                success: true,
-
-                orders: orders
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "GET ORDERS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not load orders."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   CREATE ORDER
-===================================================== */
-
-app.post(
-    "/api/orders",
-    (req, res) => {
-
-        try {
-
-            const {
-
-                name,
-
-                customer_name,
-
-                email,
-
-                phone,
-
-                address,
-
-                city,
-
-                state,
-
-                items,
-
-                total,
-
-                payment_method,
-
-                payment_status,
-
-                payment_reference
-
-            } = req.body;
-
-
-            const customerName =
-                name || customer_name;
-
-
-            if (
-                !customerName ||
-                !items ||
-                total === undefined
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Please provide all required order information."
-
-                });
-
-            }
-
-
-            const orderItems =
-                typeof items === "string"
-
-                    ? items
-
-                    : JSON.stringify(items);
-
-
-            const finalPaymentMethod =
-                payment_method ||
-                "Bank Transfer";
-
-
-            const finalPaymentStatus =
-                payment_status ||
-                "Pending";
-
-
-            const finalPaymentReference =
-                payment_reference ||
-                "";
-
-
-            const numericTotal =
-                Number(total);
-
-
-            if (
-                Number.isNaN(
-                    numericTotal
-                )
-            ) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Order total must be a valid number."
-
-                });
-
-            }
-
-
-            const result =
-                db.prepare(`
-                    INSERT INTO orders
-                    (
-                        customer_name,
-                        email,
-                        phone,
-                        address,
-                        city,
-                        state,
-                        items,
-                        total,
-                        status,
-                        payment_method,
-                        payment_status,
-                        payment_reference
-                    )
-                    VALUES
-                    (
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        ?,
-                        'Pending',
-                        ?,
-                        ?,
-                        ?
-                    )
-                `).run(
-
-                    customerName,
-
-                    email || "",
-
-                    phone || "",
-
-                    address || "",
-
-                    city || "",
-
-                    state || "",
-
-                    orderItems,
-
-                    numericTotal,
-
-                    finalPaymentMethod,
-
-                    finalPaymentStatus,
-
-                    finalPaymentReference
-
-                );
-
-
-            const order =
-                db.prepare(`
-                    SELECT *
-                    FROM orders
-                    WHERE id = ?
-                `).get(
-                    result.lastInsertRowid
-                );
-
-
-            res.status(201).json({
-
-                success: true,
-
-                message:
-                    "Order created successfully.",
-
-                order:
-                    order
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "CREATE ORDER ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    error.message ||
-                    "Could not create order."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   UPDATE ORDER STATUS
-===================================================== */
-
-app.put(
-    "/api/orders/:id/status",
-    (req, res) => {
-
-        try {
-
-            const id =
-                Number(req.params.id);
-
-
-            const {
-                status
-            } = req.body;
-
-
-            if (!status) {
-
-                return res.status(400).json({
-
-                    success: false,
-
-                    message:
-                        "Order status is required."
-
-                });
-
-            }
-
-
-            db.prepare(`
-                UPDATE orders
-
-                SET status = ?
-
-                WHERE id = ?
-            `).run(
-
-                status,
-
-                id
-
-            );
-
-
-            const order =
-                db.prepare(`
-                    SELECT *
-                    FROM orders
-                    WHERE id = ?
-                `).get(id);
-
-
-            res.json({
-
-                success: true,
-
-                message:
-                    "Order status updated.",
-
-                order:
-                    order
-
-            });
-
-        } catch (error) {
-
-            console.error(
-                "UPDATE ORDER STATUS ERROR:",
-                error
-            );
-
-            res.status(500).json({
-
-                success: false,
-
-                message:
-                    "Could not update order status."
-
-            });
-
-        }
-
-    }
-);
-
-
-/* =====================================================
-   MULTER ERROR HANDLER
-===================================================== */
-
-app.use(
-    (error, req, res, next) => {
-
-        if (
-            error instanceof multer.MulterError
-        ) {
-
-            console.error(
-                "MULTER ERROR:",
-                error
-            );
-
-
+});
+
+// SUBMIT NEW RECOMMENDATION REQUEST
+app.post("/api/recommendation-requests", async (req, res) => {
+    try {
+        const {
+            mainConcern, currentProduct, previousProducts, routine,
+            irritation, allergies, budget, customerName,
+            customerEmail, customerPhone, skinType
+        } = req.body;
+
+        if (!mainConcern || !customerName) {
             return res.status(400).json({
-
                 success: false,
-
-                message:
-                    error.message
-
+                message: "Please provide your main concern and name."
             });
-
         }
 
+        const { data: request, error } = await supabase
+            .from("recommendation_requests")
+            .insert([{
+                main_concern: mainConcern,
+                skin_type: skinType || "Not specified",
+                current_product: currentProduct || "",
+                previous_products: previousProducts || "",
+                routine: routine || "",
+                irritation: irritation || "",
+                allergies: allergies || "",
+                budget: budget || "",
+                customer_name: customerName,
+                customer_email: customerEmail || "",
+                customer_phone: customerPhone || "",
+                status: "New"
+            }])
+            .select()
+            .single();
 
-        if (error) {
+        if (error) throw error;
 
-            console.error(
-                "SERVER ERROR:",
-                error
-            );
-
-
-            return res.status(500).json({
-
-                success: false,
-
-                message:
-                    error.message ||
-                    "Server error."
-
-            });
-
-        }
-
-
-        next();
-
+        res.status(201).json({
+            success: true,
+            message: "Skin assessment submitted successfully.",
+            request
+        });
+    } catch (error) {
+        console.error("ADD RECOMMENDATION REQUEST ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not submit assessment." });
     }
-);
+});
 
+// UPDATE RECOMMENDATION REQUEST STATUS
+app.put("/api/recommendation-requests/:id/status", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { status } = req.body;
+
+        const { error } = await supabase
+            .from("recommendation_requests")
+            .update({ status: status || "Reviewed" })
+            .eq("id", id);
+
+        if (error) throw error;
+        res.json({ success: true, message: "Status updated." });
+    } catch (error) {
+        console.error("UPDATE STATUS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not update status." });
+    }
+});
+
+// SAVE RECOMMENDATION
+app.put("/api/recommendation-requests/:id/recommendation", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { recommendation, recommendation_notes } = req.body;
+
+        const { error } = await supabase
+            .from("recommendation_requests")
+            .update({
+                recommendation: recommendation || "",
+                recommendation_notes: recommendation_notes || "",
+                status: "Recommended"
+            })
+            .eq("id", id);
+
+        if (error) throw error;
+        res.json({ success: true, message: "Recommendation saved successfully." });
+    } catch (error) {
+        console.error("SAVE RECOMMENDATION ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not save recommendation." });
+    }
+});
+
+/* =====================================================
+   CONTACT & BUSINESS SETTINGS API
+===================================================== */
+
+// GET CONTACT SETTINGS
+app.get("/api/contact", async (_req, res) => {
+    try {
+        const { data, error } = await supabase
+            .from("contact_settings")
+            .select("*")
+            .limit(1);
+
+        if (error) throw error;
+
+        const contact = (data && data.length > 0) ? data[0] : {};
+        res.json({ success: true, contact });
+    } catch (error) {
+        console.error("GET CONTACT ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load contact details." });
+    }
+});
+
+// UPDATE CONTACT SETTINGS
+app.put("/api/contact", async (req, res) => {
+    try {
+        const {
+            whatsapp, phone, email, instagram, tiktok, address,
+            delivery_areas, delivery_fee, bank_name, account_name,
+            account_number, payment_methods, recommendation_fee
+        } = req.body;
+
+        const updates = {
+            whatsapp: whatsapp || "",
+            phone: phone || "",
+            email: email || "",
+            instagram: instagram || "",
+            tiktok: tiktok || "",
+            address: address || "",
+            delivery_areas: delivery_areas || "",
+            delivery_fee: delivery_fee || "",
+            bank_name: bank_name || "",
+            account_name: account_name || "",
+            account_number: account_number || "",
+            payment_methods: payment_methods || "",
+            recommendation_fee: recommendation_fee || "",
+            updated_at: new Date().toISOString()
+        };
+
+        // Check if row 1 exists
+        const { data: existing } = await supabase.from("contact_settings").select("id").limit(1);
+
+        let opError;
+        if (existing && existing.length > 0) {
+            const { error } = await supabase
+                .from("contact_settings")
+                .update(updates)
+                .eq("id", existing[0].id);
+            opError = error;
+        } else {
+            const { error } = await supabase
+                .from("contact_settings")
+                .insert([{ id: 1, ...updates }]);
+            opError = error;
+        }
+
+        if (opError) throw opError;
+
+        res.json({ success: true, message: "Business details updated successfully in Supabase." });
+    } catch (error) {
+        console.error("UPDATE CONTACT ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not update contact details." });
+    }
+});
+
+/* =====================================================
+   ORDERS API
+===================================================== */
+
+// GET ALL ORDERS
+app.get("/api/orders", async (_req, res) => {
+    try {
+        const { data: orders, error } = await supabase
+            .from("orders")
+            .select("*")
+            .order("id", { ascending: false });
+
+        if (error) throw error;
+        res.json({ success: true, orders: orders || [] });
+    } catch (error) {
+        console.error("GET ORDERS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not load orders." });
+    }
+});
+
+// CREATE NEW ORDER
+app.post("/api/orders", async (req, res) => {
+    try {
+        const {
+            customer_name, email, phone, address, city, state,
+            items, total, payment_method, payment_status, payment_reference
+        } = req.body;
+
+        if (!customer_name || !items || total === undefined) {
+            return res.status(400).json({
+                success: false,
+                message: "Customer name, items, and total are required."
+            });
+        }
+
+        const serializedItems = typeof items === "string" ? items : JSON.stringify(items);
+
+        const { data: newOrder, error } = await supabase
+            .from("orders")
+            .insert([{
+                customer_name: customer_name.trim(),
+                email: email ? email.trim() : "",
+                phone: phone ? phone.trim() : "",
+                address: address ? address.trim() : "",
+                city: city ? city.trim() : "",
+                state: state ? state.trim() : "",
+                items: serializedItems,
+                total: Number(total),
+                payment_method: payment_method || "Bank Transfer",
+                payment_status: payment_status || "Pending",
+                payment_reference: payment_reference || "",
+                status: "Pending"
+            }])
+            .select()
+            .single();
+
+        if (error) throw error;
+
+        res.status(201).json({
+            success: true,
+            message: "Order placed successfully.",
+            order: newOrder
+        });
+    } catch (error) {
+        console.error("CREATE ORDER ERROR:", error);
+        res.status(500).json({
+            success: false,
+            message: error.message || "Could not place order."
+        });
+    }
+});
+
+// UPDATE ORDER STATUS
+app.put("/api/orders/:id/status", async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+        const { status } = req.body;
+
+        const { error } = await supabase
+            .from("orders")
+            .update({ status: status || "Pending" })
+            .eq("id", id);
+
+        if (error) throw error;
+        res.json({ success: true, message: "Order status updated successfully." });
+    } catch (error) {
+        console.error("UPDATE ORDER STATUS ERROR:", error);
+        res.status(500).json({ success: false, message: "Could not update order status." });
+    }
+});
 
 /* =====================================================
    START SERVER
 ===================================================== */
 
-app.listen(
-    PORT,
-    () => {
-
-        console.log(
-            `L'Aura backend running at http://localhost:${PORT}`
-        );
-
-    }
-);
+app.listen(PORT, () => {
+    console.log(`===============================================`);
+    console.log(`L’Aura Skinsation backend running on port ${PORT}`);
+    console.log(`Database connected to: Supabase Cloud PostgreSQL`);
+    console.log(`Images stored in: Supabase Storage (product-images)`);
+    console.log(`===============================================`);
+});

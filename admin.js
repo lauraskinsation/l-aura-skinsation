@@ -1,9 +1,31 @@
-const API_HOST =
-    window.location.hostname === "localhost" ||
-    window.location.hostname === "127.0.0.1"
-        ? "http://localhost:3000"
-        : "https://l-aura-skinsation.onrender.com";
-const API_URL = `${API_HOST}/api`;
+// =====================================================
+// L’AURA SKINSATION — ADMIN DASHBOARD JAVASCRIPT
+// =====================================================
+
+function getInitialApiHost() {
+    const saved = localStorage.getItem("laura_api_host");
+    if (saved) return saved;
+
+    const isLocal =
+        window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1" ||
+        window.location.protocol === "file:" ||
+        !window.location.hostname;
+
+    return isLocal ? "http://localhost:3000" : "https://l-aura-skinsation.onrender.com";
+}
+
+let API_HOST = getInitialApiHost();
+let API_URL = `${API_HOST}/api`;
+
+function updateApiHost(newHost) {
+    API_HOST = newHost;
+    API_URL = `${newHost}/api`;
+    localStorage.setItem("laura_api_host", newHost);
+    checkBackendStatus();
+    loadAllAdminData();
+}
+
 // =====================================================
 // IMAGE URL HELPER — RENDER + SUPABASE
 // =====================================================
@@ -20,7 +42,7 @@ function getImageUrl(imagePath) {
         return imagePath;
     }
 
-    return `https://l-aura-skinsation.onrender.com${imagePath}`;
+    return `${API_HOST}${imagePath}`;
 }
 
 /* =====================================================
@@ -69,6 +91,9 @@ function escapeHtml(value) {
    PRODUCTS
 ===================================================== */
 
+let adminProductsCache = [];
+let editingProductId = null;
+
 async function loadAdminProducts() {
 
     const container =
@@ -92,7 +117,8 @@ async function loadAdminProducts() {
             return;
         }
 
-        renderAdminProducts(data.products);
+        adminProductsCache = data.products || [];
+        renderAdminProducts(adminProductsCache);
 
     } catch (error) {
 
@@ -187,6 +213,14 @@ function renderAdminProducts(products) {
 
                 <button
                     type="button"
+                    class="edit-product"
+                    data-id="${product.id}"
+                >
+                    Edit
+                </button>
+
+                <button
+                    type="button"
                     class="delete-product"
                     data-id="${product.id}"
                 >
@@ -202,8 +236,63 @@ function renderAdminProducts(products) {
 
 
 /* =====================================================
-   ADD PRODUCT
+   ADD / EDIT PRODUCT
 ===================================================== */
+
+function startEditProduct(productId) {
+
+    const product = adminProductsCache.find((p) => Number(p.id) === Number(productId));
+    if (!product) return;
+
+    editingProductId = Number(product.id);
+
+    setElementValue("productName", product.name);
+    setElementValue("productPrice", product.price);
+    setElementValue("productStock", product.stock);
+    setElementValue("productSkinType", product.skin_type);
+    setElementValue("productConcern", product.concern);
+    setElementValue("productDescription", product.description);
+
+    const imageInput = document.getElementById("productImage");
+    if (imageInput) imageInput.value = "";
+
+    const formTitle = document.getElementById("productFormTitle");
+    if (formTitle) formTitle.textContent = `Edit Product: ${product.name}`;
+
+    const submitBtn = document.getElementById("productSubmitBtn");
+    if (submitBtn) submitBtn.textContent = "Save Changes";
+
+    const cancelBtn = document.getElementById("cancelEditProductBtn");
+    if (cancelBtn) cancelBtn.style.display = "inline-flex";
+
+    const message = document.getElementById("productMessage");
+    if (message) {
+        message.textContent = "Editing mode — leave image blank to keep the existing image.";
+    }
+
+    const section = document.getElementById("admin-new-product");
+    if (section) section.scrollIntoView({ behavior: "smooth" });
+}
+
+function cancelEditProduct() {
+
+    editingProductId = null;
+
+    const productForm = document.getElementById("productForm");
+    if (productForm) productForm.reset();
+
+    const formTitle = document.getElementById("productFormTitle");
+    if (formTitle) formTitle.textContent = "Add New Product";
+
+    const submitBtn = document.getElementById("productSubmitBtn");
+    if (submitBtn) submitBtn.textContent = "Add Product";
+
+    const cancelBtn = document.getElementById("cancelEditProductBtn");
+    if (cancelBtn) cancelBtn.style.display = "none";
+
+    const message = document.getElementById("productMessage");
+    if (message) message.textContent = "";
+}
 
 function initializeProductForm() {
 
@@ -211,6 +300,11 @@ function initializeProductForm() {
         document.getElementById("productForm");
 
     if (!productForm) return;
+
+    const cancelBtn = document.getElementById("cancelEditProductBtn");
+    if (cancelBtn) {
+        cancelBtn.addEventListener("click", cancelEditProduct);
+    }
 
     productForm.addEventListener(
         "submit",
@@ -395,11 +489,16 @@ function initializeProductForm() {
                 }
 
 
+                const isEditing = editingProductId !== null;
+                const endpoint = isEditing
+                    ? `${API_URL}/products/${editingProductId}`
+                    : `${API_URL}/products`;
+
                 const response =
                     await fetch(
-                        `${API_URL}/products`,
+                        endpoint,
                         {
-                            method: "POST",
+                            method: isEditing ? "PUT" : "POST",
                             body: formData
                         }
                     );
@@ -413,18 +512,22 @@ function initializeProductForm() {
 
                     throw new Error(
                         data.message ||
-                        "Could not add product."
+                        (isEditing ? "Could not update product." : "Could not add product.")
                     );
                 }
 
 
-                if (message) {
-                    message.textContent =
-                        "Product added successfully!";
+                if (isEditing) {
+                    cancelEditProduct();
+                    if (message) {
+                        message.textContent = "Product updated successfully!";
+                    }
+                } else {
+                    productForm.reset();
+                    if (message) {
+                        message.textContent = "Product added successfully!";
+                    }
                 }
-
-
-                productForm.reset();
 
                 await loadAdminProducts();
 
@@ -2191,6 +2294,25 @@ document.addEventListener(
     "click",
     function (event) {
 
+        const editProductButton =
+            event.target.closest(
+                ".edit-product"
+            );
+
+        if (editProductButton) {
+
+            const productId =
+                Number(
+                    editProductButton.dataset.id
+                );
+
+            if (productId) {
+                startEditProduct(productId);
+            }
+
+            return;
+        }
+
         const deleteProductButton =
             event.target.closest(
                 ".delete-product"
@@ -2307,6 +2429,78 @@ document.addEventListener(
 
 
 /* =====================================================
+   BACKEND STATUS & CONNECTION MANAGER
+===================================================== */
+
+async function checkBackendStatus() {
+    const badge = document.getElementById("serverToggleBtn");
+    const indicator = document.getElementById("serverStatusIndicator");
+    const statusText = document.getElementById("serverStatusText");
+    if (!badge || !indicator || !statusText) return;
+
+    const isLocal = API_HOST.includes("localhost") || API_HOST.includes("127.0.0.1");
+    indicator.className = "status-indicator connecting";
+    statusText.textContent = isLocal ? "Checking Local (3000)..." : "Checking Cloud (Render)...";
+
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3500);
+        const res = await fetch(`${API_URL}/health`, { signal: controller.signal });
+        clearTimeout(timeoutId);
+
+        if (res.ok) {
+            indicator.className = "status-indicator";
+            statusText.textContent = isLocal ? "🟢 Local Backend (Port 3000)" : "☁️ Render Cloud Backend";
+            return true;
+        }
+    } catch (_) {}
+
+    // Auto-detect if alternate host is active
+    const altHost = isLocal ? "https://l-aura-skinsation.onrender.com" : "http://localhost:3000";
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        const altRes = await fetch(`${altHost}/api/health`, { signal: controller.signal });
+        clearTimeout(timeoutId);
+
+        if (altRes.ok) {
+            API_HOST = altHost;
+            API_URL = `${altHost}/api`;
+            localStorage.setItem("laura_api_host", altHost);
+            const isAltLocal = altHost.includes("localhost");
+            indicator.className = "status-indicator";
+            statusText.textContent = isAltLocal ? "🟢 Local Backend (Port 3000)" : "☁️ Render Cloud Backend";
+            loadAllAdminData();
+            return true;
+        }
+    } catch (_) {}
+
+    indicator.className = "status-indicator offline";
+    statusText.textContent = isLocal ? "🔴 Local (3000) Offline — Click to switch" : "🔴 Cloud Sleeping — Click to switch";
+    return false;
+}
+
+function setupBackendConnectionControl() {
+    const badge = document.getElementById("serverToggleBtn");
+    if (badge) {
+        badge.addEventListener("click", () => {
+            const isLocal = API_HOST.includes("localhost") || API_HOST.includes("127.0.0.1");
+            const newHost = isLocal ? "https://l-aura-skinsation.onrender.com" : "http://localhost:3000";
+            updateApiHost(newHost);
+        });
+    }
+    checkBackendStatus();
+}
+
+function loadAllAdminData() {
+    loadAdminProducts();
+    loadAdminReviews();
+    loadContact();
+    loadAdminOrders();
+    loadRecommendationRequests();
+}
+
+/* =====================================================
    INITIAL LOAD
 ===================================================== */
 
@@ -2320,15 +2514,9 @@ document.addEventListener(
 
         initializeContactForm();
 
-        loadAdminProducts();
+        setupBackendConnectionControl();
 
-        loadAdminReviews();
-
-        loadContact();
-
-        loadAdminOrders();
-
-        loadRecommendationRequests();
+        loadAllAdminData();
 
     }
 );

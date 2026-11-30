@@ -14,6 +14,10 @@
         L’Aura Skinsation — Admin Dashboard
     </title>
 
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
     <link
         rel="stylesheet"
         href="style.css"
@@ -40,29 +44,54 @@
 
     <div class="admin-header-right">
 
-        <span>
-            Admin Dashboard
-        </span>
+        <button id="serverToggleBtn" class="admin-server-badge" title="Click to switch between Local (localhost:3000) and Cloud (Render) backend">
+            <span class="status-indicator" id="serverStatusIndicator"></span>
+            <span id="serverStatusText">Checking Backend...</span>
+        </button>
 
-        <a href="index.html">
-            View Website
+        <a href="index.html" class="view-store-btn" target="_blank" rel="noopener noreferrer">
+            <span>View Website</span> ↗
         </a>
 
     </div>
 
 </header>
 
+<!-- QUICK JUMP SUBNAV -->
+<nav class="admin-subnav">
+    <div class="admin-subnav-inner">
+        <a href="#admin-inventory" class="admin-nav-pill">
+            <span>📦</span> Inventory
+        </a>
+        <a href="#admin-new-product" class="admin-nav-pill">
+            <span>➕</span> Add Product
+        </a>
+        <a href="#admin-orders" class="admin-nav-pill">
+            <span>🛒</span> Orders
+        </a>
+        <a href="#admin-recommendations" class="admin-nav-pill">
+            <span>📋</span> Recommendations
+        </a>
+        <a href="#admin-reviews" class="admin-nav-pill">
+            <span>⭐</span> Reviews
+        </a>
+        <a href="#admin-business-info" class="admin-nav-pill">
+            <span>⚙️</span> Business Info
+        </a>
+    </div>
+</nav>
+
 
 
 <main class="admin-container">
 
 
-    <!-- PAGE TITLE -->
+    <!-- PAGE TITLE & SUMMARY STATS -->
 
     <div class="admin-title">
 
-        <span>
-            L’AURA SKINSATION
+        <span class="admin-eyebrow">
+            L’AURA SKINSATION MANAGEMENT
         </span>
 
         <h1>
@@ -70,9 +99,39 @@
         </h1>
 
         <p>
-            Manage products, reviews, contact information,
-            payment details and customer orders from one place.
+            Manage your boutique inventory, customer reviews, contact details, payment setup, and live order requests.
         </p>
+
+    </div>
+
+    <div class="admin-quick-stats">
+
+        <div class="admin-stat-card">
+            <div class="stat-icon">🛍️</div>
+            <div class="stat-content">
+                <span class="stat-label">Storefront</span>
+                <strong class="stat-val">Active Online</strong>
+            </div>
+        </div>
+
+        <div class="admin-stat-card">
+            <div class="stat-icon">🎨</div>
+            <div class="stat-content">
+                <span class="stat-label">Theme Mode</span>
+                <strong class="stat-val">Champagne Obsidian</strong>
+            </div>
+        </div>
+
+        <div class="admin-stat-card">
+            <div class="stat-icon">⚡</div>
+            <div class="stat-content">
+                <span class="stat-label">Shortcuts</span>
+                <div class="stat-shortcuts">
+                    <a href="#admin-new-product">+ Add Product</a>
+                    <a href="#admin-orders">View Orders</a>
+                </div>
+            </div>
+        </div>
 
     </div>
 
@@ -82,7 +141,7 @@
          PRODUCTS
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-new-product">
 
         <div class="admin-card-header">
 
@@ -92,7 +151,7 @@
                     PRODUCT MANAGEMENT
                 </span>
 
-                <h2>
+                <h2 id="productFormTitle">
                     Add New Product
                 </h2>
 
@@ -237,12 +296,26 @@
 
 
 
-            <button
-                type="submit"
-                class="admin-submit"
-            >
-                Add Product
-            </button>
+            <div class="admin-form-actions">
+
+                <button
+                    type="submit"
+                    class="admin-submit"
+                    id="productSubmitBtn"
+                >
+                    Add Product
+                </button>
+
+                <button
+                    type="button"
+                    id="cancelEditProductBtn"
+                    class="secondary-button"
+                    style="display: none;"
+                >
+                    Cancel Edit
+                </button>
+
+            </div>
 
 
             <p
@@ -261,7 +334,7 @@
          EXISTING PRODUCTS
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-inventory">
 
         <div class="admin-card-header">
 
@@ -297,7 +370,7 @@
          REVIEWS
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-reviews">
 
         <div class="admin-card-header">
 
@@ -475,7 +548,7 @@
          CONTACT & PAYMENT INFORMATION
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-business-info">
 
         <div class="admin-card-header">
 
@@ -806,7 +879,7 @@
          ORDERS
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-orders">
 
         <div class="admin-card-header">
 
@@ -847,7 +920,7 @@
          RECOMMENDATION REQUESTS
     ================================================== -->
 
-    <section class="admin-card">
+    <section class="admin-card" id="admin-recommendations">
 
         <div class="admin-card-header">
 

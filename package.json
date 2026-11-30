@@ -1,0 +1,9 @@
+{
+  "name": "l-aura-skinsation",
+  "version": "1.0.0",
+  "description": "L'Aura Skinsation Storefront & Backend",
+  "scripts": {
+    "start": "node backend/server.js",
+    "postinstall": "cd backend && npm install"
+  }
+}

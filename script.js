@@ -3,12 +3,26 @@
 // Main Website JavaScript
 // =====================================================
 
-const API_HOST =
-    window.location.hostname === "localhost" ||
-    window.location.hostname === "127.0.0.1"
-        ? "http://localhost:3000"
-        : "https://l-aura-skinsation.onrender.com";
-const API_URL = `${API_HOST}/api`;
+function isLocalEnvironment() {
+    return (
+        window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1" ||
+        window.location.protocol === "file:" ||
+        !window.location.hostname
+    );
+}
+
+function getInitialApiHost() {
+    if (!isLocalEnvironment()) {
+        return "https://l-aura-skinsation.onrender.com";
+    }
+    const saved = localStorage.getItem("laura_api_host");
+    return saved || "http://localhost:3000";
+}
+
+let API_HOST = getInitialApiHost();
+let API_URL = `${API_HOST}/api`;
+
 // =====================================================
 // IMAGE URL HELPER — RENDER + SUPABASE
 // =====================================================
@@ -29,12 +43,19 @@ function getImageUrl(imagePath) {
     // Existing images stored on the backend
     return `${API_HOST}${imagePath}`;
 }
-async function apiFetch(url, options, attempts = 4) {
+
+async function apiFetch(url, options, attempts = 3) {
     let lastError;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        const isLocalCall = url.includes("localhost") || url.includes("127.0.0.1");
+        const timeoutMs = isLocalCall ? 5000 : 25000;
+
         try {
-            const response = await fetch(url, options);
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+            const response = await fetch(url, { ...options, signal: controller.signal });
+            clearTimeout(timeoutId);
 
             if (response.ok) {
                 return response;
@@ -43,10 +64,32 @@ async function apiFetch(url, options, attempts = 4) {
             lastError = new Error(`Request failed with status ${response.status}`);
         } catch (error) {
             lastError = error;
+
+            // Only attempt alternate host fallback when running locally
+            if (isLocalEnvironment() && url.startsWith(API_HOST)) {
+                const altHost = API_HOST.includes("localhost")
+                    ? "https://l-aura-skinsation.onrender.com"
+                    : "http://localhost:3000";
+                const altUrl = url.replace(API_HOST, altHost);
+                const altTimeout = altHost.includes("localhost") ? 3000 : 15000;
+
+                try {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), altTimeout);
+                    const altRes = await fetch(altUrl, { ...options, signal: controller.signal });
+                    clearTimeout(timeoutId);
+                    if (altRes.ok) {
+                        API_HOST = altHost;
+                        API_URL = `${altHost}/api`;
+                        localStorage.setItem("laura_api_host", altHost);
+                        return altRes;
+                    }
+                } catch (_) {}
+            }
         }
 
         if (attempt < attempts) {
-            await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+            await new Promise((resolve) => setTimeout(resolve, attempt * 800));
         }
     }
 
