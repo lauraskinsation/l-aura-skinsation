@@ -785,7 +785,7 @@
 
                     Your order has been received.
                     Your order will be processed after
-                    L’Aura Skinsation confirms your payment.
+                    L'Aura Skinsation confirms your payment.
 
                 </div>
 
@@ -911,6 +911,35 @@ let cart =
     ) || [];
 
 
+function getCartItemPrice(item) {
+
+    if (item.price === null || item.price === undefined || item.price === "") {
+        return null;
+    }
+
+    const rawPrice = typeof item.price === "string"
+        ? item.price.replace(/[^\d.-]/g, "")
+        : item.price;
+    const price = Number(rawPrice);
+
+    return Number.isFinite(price) && price >= 0
+        ? price
+        : null;
+
+}
+
+
+function getCartItemQuantity(item) {
+
+    const quantity = Number(item.quantity);
+
+    return Number.isFinite(quantity) && quantity > 0
+        ? quantity
+        : 1;
+
+}
+
+
 
 /* =====================================================
    DISPLAY CART
@@ -937,16 +966,22 @@ function displayCart() {
 
 
     let total = 0;
+    let hasValidPrices = true;
 
 
     cart.forEach(item => {
 
-        const itemTotal =
-            Number(item.price) *
-            Number(item.quantity);
+        const price = getCartItemPrice(item);
+        const quantity = getCartItemQuantity(item);
+        const itemTotal = price === null
+            ? null
+            : price * quantity;
 
-
-        total += itemTotal;
+        if (itemTotal === null) {
+            hasValidPrices = false;
+        } else {
+            total += itemTotal;
+        }
 
 
         const div =
@@ -968,14 +1003,15 @@ function displayCart() {
                 <br>
 
                 <small>
-                    Quantity: ${item.quantity}
+                    Quantity: ${quantity}
+                    ${itemTotal === null ? "<br>Price unavailable. Remove and add this item again." : ""}
                 </small>
 
             </div>
 
             <div class="order-item-price">
 
-                ₦${itemTotal.toLocaleString()}
+                ${itemTotal === null ? "Unavailable" : `₦${itemTotal.toLocaleString()}`}
 
             </div>
 
@@ -989,8 +1025,11 @@ function displayCart() {
     });
 
 
-    checkoutTotal.textContent =
-        `₦${total.toLocaleString()}`;
+    checkoutTotal.textContent = hasValidPrices
+        ? `₦${total.toLocaleString()}`
+        : "Price unavailable";
+
+    placeOrderButton.disabled = !hasValidPrices;
 
 }
 
@@ -1340,6 +1379,15 @@ checkoutForm.addEventListener(
         const total =
             getCartTotal();
 
+        if (!Number.isFinite(total)) {
+            alert(
+                "One or more items has an invalid price. Remove it from your cart and add it again."
+            );
+            placeOrderButton.disabled = false;
+            placeOrderButton.textContent = "Place Order";
+            return;
+        }
+
 
         const paymentStatus =
             selectedPayment ===
@@ -1350,7 +1398,7 @@ checkoutForm.addEventListener(
 
         const orderData = {
 
-            name:
+            customer_name:
                 formData.get(
                     "name"
                 ),
